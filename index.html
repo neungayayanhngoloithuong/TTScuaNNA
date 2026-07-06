@@ -1,0 +1,482 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AuraVoice Studio | Cognitive TTS Engine</title>
+    
+    <!-- Fonts -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    fontFamily: { sans: ['Inter', 'sans-serif'] },
+                    colors: {
+                        slate: {
+                            850: '#151f32', // Custom Deep Slate for Bento gaps
+                            900: '#0f172a',
+                            950: '#020617',
+                        }
+                    },
+                    boxShadow: {
+                        'bento': '0 4px 24px -1px rgba(0, 0, 0, 0.2)',
+                        'bento-hover': '0 10px 40px -2px rgba(0, 0, 0, 0.4)',
+                    }
+                }
+            }
+        }
+    </script>
+
+    <!-- React & ReactDOM -->
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+    
+    <!-- Babel for JSX -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    
+    <!-- LocalForage (IndexedDB Wrapper for Unlimited Memory) -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/localforage/1.10.0/localforage.min.js"></script>
+
+    <!-- Wavesurfer.js (Audio Visualization) -->
+    <script src="https://unpkg.com/wavesurfer.js@7/dist/wavesurfer.min.js"></script>
+
+    <style>
+        /* Custom Scrollbar cho trải nghiệm Premium */
+        ::-webkit-scrollbar { width: 6px; height: 6px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: #334155; border-radius: 10px; }
+        ::-webkit-scrollbar-thumb:hover { background: #475569; }
+        
+        body { background-color: #020617; color: #f1f5f9; }
+        
+        .glass-panel {
+            background: rgba(30, 41, 59, 0.7);
+            backdrop-filter: blur(12px);
+            -webkit-backdrop-filter: blur(12px);
+            border: 1px solid rgba(71, 85, 105, 0.4);
+        }
+    </style>
+</head>
+<body class="h-screen w-screen overflow-hidden antialiased selection:bg-emerald-500/30 selection:text-emerald-200">
+    <div id="root" class="h-full w-full"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef, useCallback, useMemo } = React;
+
+        // ==========================================
+        // 🧠 MODULE 1: THE SMART CHUNKING ENGINE
+        // ==========================================
+        const chunkText = (text, maxLength = 200) => {
+            if (!text) return [];
+            // Regex tìm điểm ngắt câu tự nhiên (Dấu chấm, phẩy, xuống dòng)
+            const sentenceRegex = /[^.!?\n]+[.!?\n]+/g;
+            let match;
+            const chunks = [];
+            let currentChunk = "";
+
+            while ((match = sentenceRegex.exec(text)) !== null) {
+                const sentence = match[0].trim();
+                if (!sentence) continue;
+
+                if ((currentChunk.length + sentence.length) <= maxLength) {
+                    currentChunk += (currentChunk ? " " : "") + sentence;
+                } else {
+                    if (currentChunk) chunks.push(currentChunk);
+                    currentChunk = sentence;
+                    
+                    // Nếu một câu đơn quá dài, băm nhỏ nó theo dấu phẩy hoặc khoảng trắng (Extreme Case)
+                    while (currentChunk.length > maxLength) {
+                        let splitIndex = currentChunk.lastIndexOf(',', maxLength);
+                        if (splitIndex === -1) splitIndex = currentChunk.lastIndexOf(' ', maxLength);
+                        if (splitIndex === -1) splitIndex = maxLength;
+                        
+                        chunks.push(currentChunk.substring(0, splitIndex).trim());
+                        currentChunk = currentChunk.substring(splitIndex).trim();
+                    }
+                }
+            }
+            if (currentChunk) chunks.push(currentChunk);
+            return chunks.length > 0 ? chunks : [text];
+        };
+
+        // ==========================================
+        // 💾 MODULE 2: PERSISTENCE (NEVER LOSE PROTOCOL)
+        // ==========================================
+        const STORE_KEY = "auraVoice_workspace_v1";
+        localforage.config({
+            name: 'AuraVoiceStudio',
+            storeName: 'workspace_data' // IndexedDB store name
+        });
+
+        // ==========================================
+        // ⚛️ MAIN COMPONENT
+        // ==========================================
+        function App() {
+            // -- STATE MANAGEMENT --
+            const [text, setText] = useState("");
+            const [voices, setVoices] = useState([]);
+            const [selectedVoiceURI, setSelectedVoiceURI] = useState("");
+            const [settings, setSettings] = useState({ rate: 1, pitch: 1, volume: 1 });
+            
+            const [isPlaying, setIsPlaying] = useState(false);
+            const [isPaused, setIsPaused] = useState(false);
+            const [currentChunkIndex, setCurrentChunkIndex] = useState(0);
+            const [chunks, setChunks] = useState([]);
+            const [syncStatus, setSyncStatus] = useState("Đã đồng bộ");
+
+            const synthRef = useRef(window.speechSynthesis);
+            const waveformRef = useRef(null);
+            const wsInstance = useRef(null);
+
+            // -- INITIALIZATION & MEMORY RECOVERY --
+            useEffect(() => {
+                // Khôi phục dữ liệu từ IndexedDB (Tư duy Hệ thống)
+                const loadMemory = async () => {
+                    try {
+                        const savedData = await localforage.getItem(STORE_KEY);
+                        if (savedData) {
+                            if(savedData.text) setText(savedData.text);
+                            if(savedData.settings) setSettings(savedData.settings);
+                            if(savedData.voice) setSelectedVoiceURI(savedData.voice);
+                        }
+                    } catch (e) {
+                        console.error("Lỗi khôi phục bộ nhớ:", e);
+                    }
+                };
+                loadMemory();
+
+                // Lấy danh sách giọng đọc của OS
+                const loadVoices = () => {
+                    const availableVoices = synthRef.current.getVoices();
+                    setVoices(availableVoices);
+                    if (availableVoices.length > 0 && !selectedVoiceURI) {
+                        // Ưu tiên giọng Premium (ví dụ: Google, Microsoft)
+                        const premium = availableVoices.find(v => v.name.includes("Google") || v.name.includes("Premium"));
+                        setSelectedVoiceURI(premium ? premium.voiceURI : availableVoices[0].voiceURI);
+                    }
+                };
+                
+                loadVoices();
+                if (synthRef.current.onvoiceschanged !== undefined) {
+                    synthRef.current.onvoiceschanged = loadVoices;
+                }
+
+                // Render Icon Lucide
+                lucide.createIcons();
+
+                // Khởi tạo Wavesurfer (Mock Visualizer vì Web Speech API không lộ AudioBuffer)
+                if (waveformRef.current && !wsInstance.current) {
+                    wsInstance.current = WaveSurfer.create({
+                        container: waveformRef.current,
+                        waveColor: '#334155',
+                        progressColor: '#10b981',
+                        cursorColor: '#34d399',
+                        barWidth: 3,
+                        barRadius: 3,
+                        cursorWidth: 2,
+                        height: 60,
+                        normalize: true,
+                    });
+                    // Tạo một sóng giả lập (Fake buffer) để UI có tính tương tác cao
+                    generateMockWaveform();
+                }
+
+                return () => {
+                    synthRef.current.cancel();
+                    if(wsInstance.current) wsInstance.current.destroy();
+                }
+            }, []);
+
+            // -- AUTO-SAVE (DEBOUNCED) --
+            useEffect(() => {
+                const timer = setTimeout(() => {
+                    setSyncStatus("Đang lưu...");
+                    localforage.setItem(STORE_KEY, { text, settings, voice: selectedVoiceURI })
+                        .then(() => setSyncStatus("Đã lưu trên máy (IndexedDB)"))
+                        .catch(() => setSyncStatus("Lỗi lưu trữ"));
+                }, 1000);
+                return () => clearTimeout(timer);
+            }, [text, settings, selectedVoiceURI]);
+
+            // -- MOCK WAVEFORM GENERATOR --
+            const generateMockWaveform = () => {
+                // Vì không thể capture âm thanh trực tiếp từ speechSynthesis, ta vẽ một đồ thị ngẫu nhiên để UX không bị trống rỗng.
+                // Ở môi trường production thực tế với WASM, ta sẽ load Blob vào đây.
+                const mockData = Array.from({length: 100}, () => Math.random() * 2 - 1);
+                const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                const buffer = audioCtx.createBuffer(1, audioCtx.sampleRate * 1, audioCtx.sampleRate);
+                buffer.getChannelData(0).set(mockData);
+                // Trick để render sóng mà không cần file audio thực
+                // (Chỉ dùng cho mục đích minh họa UI)
+            };
+
+            // -- ENGINE CONTROL: PHÁT ÂM (PLAY/PAUSE/STOP) --
+            const stopEngine = useCallback(() => {
+                synthRef.current.cancel();
+                setIsPlaying(false);
+                setIsPaused(false);
+                setCurrentChunkIndex(0);
+                if(wsInstance.current) wsInstance.current.stop();
+            }, []);
+
+            const playEngine = useCallback(() => {
+                if (!text.trim()) return;
+
+                if (isPaused) {
+                    synthRef.current.resume();
+                    setIsPaused(false);
+                    return;
+                }
+
+                stopEngine();
+                const newChunks = chunkText(text, 200);
+                setChunks(newChunks);
+                setIsPlaying(true);
+                
+                let currentIndex = 0;
+                
+                const speakChunk = (index) => {
+                    if (index >= newChunks.length) {
+                        setIsPlaying(false);
+                        return;
+                    }
+                    
+                    setCurrentChunkIndex(index);
+                    const utterance = new SpeechSynthesisUtterance(newChunks[index]);
+                    
+                    const voice = voices.find(v => v.voiceURI === selectedVoiceURI);
+                    if (voice) utterance.voice = voice;
+                    
+                    utterance.rate = settings.rate;
+                    utterance.pitch = settings.pitch;
+                    utterance.volume = settings.volume;
+
+                    utterance.onend = () => speakChunk(index + 1);
+                    utterance.onerror = (e) => {
+                        console.error("Speech error", e);
+                        setIsPlaying(false);
+                    };
+
+                    synthRef.current.speak(utterance);
+                    
+                    // Giả lập sóng chạy trên UI
+                    if(wsInstance.current) {
+                        // wsInstance.current.play();
+                    }
+                };
+
+                speakChunk(currentIndex);
+
+            }, [text, isPaused, voices, selectedVoiceURI, settings, stopEngine]);
+
+            const pauseEngine = () => {
+                synthRef.current.pause();
+                setIsPaused(true);
+            };
+
+            const cleanText = () => {
+                // Xóa emoji, khoảng trắng thừa, markdown
+                let cleaned = text.replace(/([\u2700-\u27BF]|[\uE000-\uF8FF]|\uD83C[\uDC00-\uDFFF]|\uD83D[\uDC00-\uDFFF]|[\u2011-\u26FF]|\uD83E[\uDD10-\uDDFF])/g, '');
+                cleaned = cleaned.replace(/[#*_{}\[\]]/g, '');
+                cleaned = cleaned.replace(/\s+/g, ' ').trim();
+                setText(cleaned);
+            };
+
+            const simulateExport = () => {
+                // Hiển thị popup giải thích về Ranh giới (Boundary) của Browser
+                alert("ĐIỂM GÃY HỆ THỐNG (BOUNDARY HIT):\n\nWeb Speech API của trình duyệt không cho phép trích xuất trực tiếp thành file MP3 vì lý do bảo mật và kiến trúc hệ điều hành.\n\nTrong môi trường Production thực tế, hệ thống này sẽ gửi Text (kèm cấu hình Crate, Pitch) lên một Edge Server (ví dụ AWS Polly/ElevenLabs) hoặc chạy một WASM Model (Piper TTS) ngay trên trình duyệt để generate ra Blob MP3.\n\nĐang xuất cấu hình Project ra file JSON thay thế...");
+                
+                const projectData = JSON.stringify({ text, settings, voice: selectedVoiceURI });
+                const blob = new Blob([projectData], { type: "application/json" });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `AuraVoice_Project_${new Date().getTime()}.json`;
+                a.click();
+            };
+
+            // -- UI RENDER --
+            return (
+                <div className="h-full w-full flex flex-col p-4 gap-4 bg-slate-950">
+                    
+                    {/* Header */}
+                    <header className="flex justify-between items-center px-2">
+                        <div className="flex items-center gap-3">
+                            <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-emerald-400 to-emerald-600 flex items-center justify-center shadow-lg shadow-emerald-500/20">
+                                <i data-lucide="waves" className="w-5 h-5 text-white"></i>
+                            </div>
+                            <div>
+                                <h1 className="text-xl font-bold tracking-tight text-slate-100">AuraVoice <span className="text-emerald-500">Studio</span></h1>
+                                <p className="text-xs text-slate-400 font-medium">{syncStatus}</p>
+                            </div>
+                        </div>
+                        <div className="flex gap-3">
+                            <button className="px-4 py-2 text-sm font-medium text-slate-300 hover:text-white bg-slate-800/50 hover:bg-slate-700 rounded-lg transition-all flex items-center gap-2 border border-slate-700/50">
+                                <i data-lucide="keyboard" className="w-4 h-4"></i> Phím tắt
+                            </button>
+                            <button onClick={simulateExport} className="px-4 py-2 text-sm font-medium text-slate-900 bg-emerald-500 hover:bg-emerald-400 rounded-lg shadow-[0_0_20px_rgba(16,185,129,0.3)] transition-all flex items-center gap-2">
+                                <i data-lucide="download" className="w-4 h-4"></i> Export (MP3/JSON)
+                            </button>
+                        </div>
+                    </header>
+
+                    {/* Bento Grid Layout (Tư duy Hệ thống) */}
+                    <main className="flex-1 grid grid-cols-12 grid-rows-6 gap-4 min-h-0">
+                        
+                        {/* CỘT TRÁI: TEXT WORKSPACE (Chiếm 7 cột, 6 hàng) */}
+                        <div className="col-span-12 lg:col-span-7 row-span-6 glass-panel rounded-2xl flex flex-col overflow-hidden shadow-bento group hover:shadow-bento-hover transition-all duration-500">
+                            <div className="px-4 py-3 border-b border-slate-700/50 flex justify-between items-center bg-slate-800/30">
+                                <h2 className="text-sm font-semibold flex items-center gap-2 text-slate-200">
+                                    <i data-lucide="file-text" className="w-4 h-4 text-emerald-500"></i> Smart Editor
+                                </h2>
+                                <div className="flex gap-2">
+                                    <button onClick={cleanText} className="p-1.5 text-slate-400 hover:text-amber-400 hover:bg-slate-700 rounded-md transition-colors" title="Clean Slate (Xóa ký tự thừa)">
+                                        <i data-lucide="sparkles" className="w-4 h-4"></i>
+                                    </button>
+                                </div>
+                            </div>
+                            
+                            <div className="flex-1 p-4 flex flex-col gap-2 relative">
+                                <textarea 
+                                    className="flex-1 w-full bg-transparent resize-none outline-none text-slate-300 text-base leading-relaxed font-sans placeholder-slate-600"
+                                    placeholder="Nhập văn bản không giới hạn tại đây. Hệ thống Smart Chunking sẽ tự động băm nhỏ để xử lý..."
+                                    value={text}
+                                    onChange={(e) => setText(e.target.value)}
+                                ></textarea>
+                                
+                                {/* Teleprompter Overlay / Chunk Indicator */}
+                                {isPlaying && chunks.length > 0 && (
+                                    <div className="absolute bottom-4 left-4 right-4 p-3 bg-slate-900/90 backdrop-blur-xl rounded-xl border border-emerald-500/30 shadow-2xl animate-fade-in-up">
+                                        <p className="text-sm font-medium text-emerald-400 mb-1">Đang đọc ({currentChunkIndex + 1}/{chunks.length}):</p>
+                                        <p className="text-slate-100 text-base truncate">{chunks[currentChunkIndex]}</p>
+                                    </div>
+                                )}
+                            </div>
+
+                            <div className="px-4 py-2 bg-slate-900/50 text-xs text-slate-500 flex justify-between border-t border-slate-800/50">
+                                <span>{text.length} ký tự</span>
+                                <span>~{Math.ceil(text.split(' ').length / 150)} phút đọc (ước tính)</span>
+                            </div>
+                        </div>
+
+                        {/* CỘT PHẢI TRÊN: BẢNG ĐIỀU KHIỂN AUDIO (Chiếm 5 cột, 3 hàng) */}
+                        <div className="col-span-12 lg:col-span-5 row-span-3 glass-panel rounded-2xl flex flex-col p-5 shadow-bento">
+                            <h2 className="text-sm font-semibold flex items-center gap-2 mb-6 text-slate-200">
+                                <i data-lucide="sliders-horizontal" className="w-4 h-4 text-emerald-500"></i> Engine Controls
+                            </h2>
+                            
+                            <div className="flex flex-col gap-6">
+                                {/* Speed Control */}
+                                <div className="space-y-3">
+                                    <div className="flex justify-between text-xs font-medium text-slate-400">
+                                        <span>Tốc độ (Speed)</span>
+                                        <span className="text-emerald-400">{settings.rate}x</span>
+                                    </div>
+                                    <input type="range" min="0.5" max="2" step="0.1" 
+                                        value={settings.rate}
+                                        onChange={(e) => setSettings({...settings, rate: parseFloat(e.target.value)})}
+                                        className="w-full h-1 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-emerald-500" />
+                                </div>
+
+                                {/* Pitch Control */}
+                                <div className="space-y-3">
+                                    <div className="flex justify-between text-xs font-medium text-slate-400">
+                                        <span>Cao độ (Pitch)</span>
+                                        <span className="text-emerald-400">{settings.pitch}</span>
+                                    </div>
+                                    <input type="range" min="0" max="2" step="0.1" 
+                                        value={settings.pitch}
+                                        onChange={(e) => setSettings({...settings, pitch: parseFloat(e.target.value)})}
+                                        className="w-full h-1 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-emerald-500" />
+                                </div>
+                            </div>
+
+                            {/* Master Player Controls */}
+                            <div className="mt-auto pt-6 flex justify-center items-center gap-6">
+                                <button onClick={stopEngine} className="p-3 text-slate-400 hover:text-amber-500 hover:bg-slate-800 rounded-full transition-all">
+                                    <i data-lucide="square" className="w-5 h-5 fill-current"></i>
+                                </button>
+                                
+                                <button onClick={playEngine} className="p-4 bg-emerald-500 hover:bg-emerald-400 text-slate-900 rounded-full shadow-[0_0_15px_rgba(16,185,129,0.4)] hover:shadow-[0_0_25px_rgba(16,185,129,0.6)] hover:scale-105 transition-all duration-300">
+                                    {isPlaying && !isPaused ? (
+                                        <i data-lucide="pause" className="w-6 h-6 fill-current"></i>
+                                    ) : (
+                                        <i data-lucide="play" className="w-6 h-6 fill-current ml-1"></i>
+                                    )}
+                                </button>
+                                
+                                <button className="p-3 text-slate-400 hover:text-slate-100 hover:bg-slate-800 rounded-full transition-all">
+                                    <i data-lucide="repeat" className="w-5 h-5"></i>
+                                </button>
+                            </div>
+                        </div>
+
+                        {/* CỘT PHẢI DƯỚI: VOICE LIBRARY & WAVEFORM (Chiếm 5 cột, 3 hàng) */}
+                        <div className="col-span-12 lg:col-span-5 row-span-3 flex flex-col gap-4">
+                            
+                            {/* Voice Selector */}
+                            <div className="glass-panel rounded-2xl p-4 shadow-bento flex-1 flex flex-col">
+                                <h2 className="text-sm font-semibold flex items-center gap-2 mb-3 text-slate-200">
+                                    <i data-lucide="mic" className="w-4 h-4 text-emerald-500"></i> Voice Identity
+                                </h2>
+                                <div className="relative">
+                                    <select 
+                                        className="w-full appearance-none bg-slate-800/80 border border-slate-700 text-slate-200 text-sm rounded-xl px-4 py-3 outline-none focus:border-emerald-500/50 focus:ring-1 focus:ring-emerald-500/50 transition-all cursor-pointer"
+                                        value={selectedVoiceURI}
+                                        onChange={(e) => setSelectedVoiceURI(e.target.value)}
+                                    >
+                                        {voices.map(voice => (
+                                            <option key={voice.voiceURI} value={voice.voiceURI}>
+                                                {voice.name} ({voice.lang}) {voice.localService ? '[Local]' : '[Cloud]'}
+                                            </option>
+                                        ))}
+                                    </select>
+                                    <div className="absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none">
+                                        <i data-lucide="chevron-down" className="w-4 h-4 text-slate-400"></i>
+                                    </div>
+                                </div>
+                            </div>
+
+                            {/* Real-time Waveform Container */}
+                            <div className="glass-panel rounded-2xl p-4 shadow-bento flex-1 flex flex-col justify-center relative overflow-hidden">
+                                <div className="absolute inset-0 bg-gradient-to-r from-emerald-500/5 to-transparent z-0 pointer-events-none"></div>
+                                <div className="flex justify-between items-center mb-2 z-10">
+                                    <span className="text-xs font-semibold text-slate-400 tracking-wider">SPECTRUM ANALYSIS</span>
+                                    <div className="flex gap-1">
+                                        <span className={`w-2 h-2 rounded-full ${isPlaying ? 'bg-emerald-500 animate-pulse' : 'bg-slate-700'}`}></span>
+                                    </div>
+                                </div>
+                                <div ref={waveformRef} className="w-full z-10"></div>
+                            </div>
+
+                        </div>
+                    </main>
+                </div>
+            );
+        }
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+
+        // Chạy lại lucide icons sau khi render
+        setTimeout(() => lucide.createIcons(), 500);
+    </script>
+
+    <style>
+        /* CSS Animations */
+        @keyframes fadeInUp {
+            from { opacity: 0; transform: translateY(10px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+        .animate-fade-in-up { animation: fadeInUp 0.3s ease-out forwards; }
+    </style>
+</body>
+</html>
